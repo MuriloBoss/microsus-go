@@ -85,11 +85,11 @@ func handleConnection(conn net.Conn) {
 
 		//Pegando o tam do body
 		line = strings.ToLower(line)
-		if strings.HasPrefix(line, "content-lenght:") {
+		if strings.HasPrefix(line, "content-length:") {
 			parts := strings.Split(line, ":")
 			if len(parts) == 2 {
 				//removendo espaços e convertento pra int
-				contentLenght, _ = strconv.Atoi(strings.TrimSpace(parts[1]))
+				contentLength, _ = strconv.Atoi(strings.TrimSpace(parts[1]))
 			}
 		}
 	}
@@ -97,7 +97,7 @@ func handleConnection(conn net.Conn) {
 	if method == "GET" && path == "/fila" {
 		handleGetFila(conn)
 	} else if method == "POST" && path == "/pacientes" {
-		handlePostPacientes(conn, reader, contentLenght)
+		handlePostPacientes(conn, reader, contentLength)
 	} else {
 		//rota inexistente
 		enviarResposta(conn, "404 Not Found", "text/plain", "Rota não encontrada")
@@ -112,15 +112,15 @@ func handleGetFila(conn net.Conn) {
 			<head><meta charset="utf-8"><title>Fila MicroSUS</title></head>
 			<body>
 				<h1>Fila de Espera - MicroSUS</h1>
-				<p>O HTML estático está funcionando perfeitamente no navegador!</p>
+				<p>O HTML estático está funcionando!!</p>
 			</body>
 			</html>`
 
 	enviarResposta(conn, "200 OK", "text/html; charset=utf-8", html)
 }
 
-func handlePostPacientes(conn net.Conn, reader *bufio.Reader, contentLenght int) {
-	if contentLenght == 0 {
+func handlePostPacientes(conn net.Conn, reader *bufio.Reader, contentLength int) {
+	if contentLength == 0 {
 		enviarResposta(conn, "400 Bad Request", "text/plain", "Body vazio")
 		return
 	}
