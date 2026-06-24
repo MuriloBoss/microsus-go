@@ -15,23 +15,30 @@ import (
 )
 
 // Modelo de Dados
+// As "tags" `json:"..."` definem como cada campo é serializado/desserializado.
+// Ex: o campo Nome em Go vira "nome" no JSON enviado/recebido pela API.
 type Paciente struct {
 	ID          int    `json:"id"`
 	Nome        string `json:"nome"`
 	Sintoma     string `json:"sintoma"`
-	Prioridade  string `json:"prioridade"` // "vermelho", "amarelo", "verde"
-	Estado      string `json:"estado"`     // "EM_FILA", "EM_ATENDIMENTO", "ATENDIDO"
+	Prioridade  string `json:"prioridade"` // "vermelho", "amarelo", "verde" (triagem tipo Manchester)
+	Estado      string `json:"estado"`     // "EM_FILA", "EM_ATENDIMENTO", "ATENDIDO" (máquina de estados)
 	HoraChegada string `json:"horaChegada"`
 	Prognostico string `json:"prognostico,omitempty"` // omitempty esconde o campo se for null
 }
 
+// Estado global da aplicação (banco de dados em memória).
+// Como várias goroutines acessam estas variáveis ao mesmo tempo, o Mutex é
+// obrigatório para evitar "race conditions" (corrupção por escrita simultânea).
 var (
-	pacientes []Paciente
-	nextID    = 1
-	mu        sync.Mutex // Protege a lista contra multitread, escritas simultaneas
+	pacientes []Paciente // "tabela" de pacientes
+	nextID    = 1        // gerador de IDs auto-incremento
+	mu        sync.Mutex // Protege a lista contra multithread, escritas simultaneas
 )
 
 func main() {
+	// Abre um socket TCP na porta 8000.
+	// web (como Gin/Echo) — protocolo HTTP
 	listener, err := net.Listen("tcp", ":8000")
 	if err != nil {
 		fmt.Println("Erro ao iniciar o servidor:", err)
@@ -41,7 +48,9 @@ func main() {
 
 	fmt.Println("Servidor MicroSUS rodando na porta 8000...")
 
+	// Loop infinito: o servidor fica eternamente aceitando novas conexões.
 	for {
+		// Accept() bloqueia até um cliente conectar e devolve a conexão.
 		conn, err := listener.Accept()
 		if err != nil {
 			fmt.Println("Erro ao aceitar conexão:", err)
@@ -94,6 +103,8 @@ func handleConnection(conn net.Conn) {
 			}
 		}
 	}
+	// ROTEADOR: como não há framework, comparamos método + caminho manualmente
+	// para decidir qual handler (controlador) deve responder a requisição.
 	if method == "POST" && path == "/pacientes" {
 		handlePostPacientes(conn, reader, contentLength)
 	} else if method == "GET" && path == "/fila" {
@@ -127,7 +138,9 @@ func handleGetFila(conn net.Conn) {
 		}
 	}
 
-	//ordenando a fila por prioridade
+	//ordenando a fila por prioridade (coração da triagem)
+	//Damos um "peso" numérico a cada cor: vermelho=1 (urgente) vem antes de verde=3.
+	//SliceStable mantém a ordem de chegada entre pacientes de mesma prioridade (FIFO).
 	sort.SliceStable(fila, func(i, j int) bool {
 		peso := map[string]int{"vermelho": 1, "amarelo": 2, "verde": 3}
 		return peso[fila[i].Prioridade] < peso[fila[j].Prioridade]
@@ -150,10 +163,11 @@ func handleChamar(conn net.Conn) {
 	mu.Lock()
 	defer mu.Unlock()
 
-	var indexParaChamar = -1
-	melhorPeso := 99
+	var indexParaChamar = -1 // -1 = "ainda não achei ninguém"
+	melhorPeso := 99         // começa alto para qualquer prioridade ser "melhor"
 
-	//Busca pelo paciente EM_FILA com maior prioridade(menor peso)
+	//Busca pelo paciente EM_FILA com maior prioridade(menor peso).
+	//Percorre todos uma vez guardando o índice do mais urgente encontrado até agora.
 	pesoMap := map[string]int{"vermelho": 1, "amarelo": 2, "verde": 3}
 	for i, p := range pacientes {
 		if p.Estado == "EM_FILA" {
@@ -165,11 +179,13 @@ func handleChamar(conn net.Conn) {
 		}
 	}
 
+	//Se ninguém estava EM_FILA, o índice continua -1 -> fila vazia.
 	if indexParaChamar == -1 {
 		enviarResposta(conn, "404 Not Found", "application/json", `{"erro": "Fila vazia"}`)
+		return
 	}
 
-	//transição de estado
+	//transição de estado: EM_FILA -> EM_ATENDIMENTO
 	pacientes[indexParaChamar].Estado = "EM_ATENDIMENTO"
 	responseJSON, _ := json.Marshal(pacientes[indexParaChamar])
 	enviarResposta(conn, "200 OK", "application/json", string(responseJSON))
@@ -199,17 +215,22 @@ func handleFinalizar(conn net.Conn, reader *bufio.Reader, contentLength int, pat
 
 	for i, p := range pacientes {
 		if p.ID == id {
-			// Validações da Máquina de Estados (Transições Inválidas)
+			// Validações da Máquina de Estados (Transições Inválidas).
+			// Só é possível finalizar quem está EM_ATENDIMENTO. Qualquer outro
+			// estado é uma transição proibida e responde 409 Conflict.
+
+			// Não pode "pular" o atendimento: precisa ser chamado antes.
 			if p.Estado == "EM_FILA" {
 				enviarResposta(conn, "409 Conflict", "application/json", `{"erro": "Paciente está EM_FILA. Chame-o primeiro."}`)
 				return
 			}
+			// ATENDIDO é estado terminal: não dá pra finalizar duas vezes.
 			if p.Estado == "ATENDIDO" {
 				enviarResposta(conn, "409 Conflict", "application/json", `{"erro": "Paciente já está ATENDIDO. Estado terminal."}`)
 				return
 			}
 
-			// Sucesso: Transição para ATENDIDO
+			// Sucesso: Transição EM_ATENDIMENTO -> ATENDIDO
 			pacientes[i].Estado = "ATENDIDO"
 			pacientes[i].Prognostico = dados.Prognostico
 			responseJSON, _ := json.Marshal(pacientes[i])
@@ -300,11 +321,18 @@ func handlePostPacientes(conn net.Conn, reader *bufio.Reader, contentLength int)
 }
 
 // Função auxiliar
+// Monta uma resposta HTTP "na mão", seguindo o formato do protocolo:
+//  1. Linha de status (ex: HTTP/1.1 200 OK)
+//  2. Headers (Content-Type, Content-Length)
+//  3. Uma linha em branco separando os headers do conteúdo
+//  4. O corpo (body) da resposta
+//
+// O \r\n (CRLF) é o separador de linha exigido pelo HTTP.
 func enviarResposta(conn net.Conn, status, contentType, body string) {
 	resposta := fmt.Sprintf("HTTP/1.1 %s\r\n", status)
 	resposta += fmt.Sprintf("Content-Type: %s\r\n", contentType)
-	resposta += fmt.Sprintf("Content-Length: %d\r\n", len(body))
-	resposta += "\r\n" //fim dos headers obrigatórios
+	resposta += fmt.Sprintf("Content-Length: %d\r\n", len(body)) // tamanho do body em bytes
+	resposta += "\r\n"                                           //fim dos headers obrigatórios
 	resposta += body
-	conn.Write([]byte(resposta))
+	conn.Write([]byte(resposta)) // escreve os bytes diretamente no socket TCP
 }
